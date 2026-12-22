@@ -34,7 +34,7 @@
 
             <label for="scalePng">
                 PNG Skalieren
-                <input type="number" name="scalePng" min=0 bind:value={scalePng} />
+                <input type="number" id="scalePng" name="scalePng" min=0 bind:value={scalePng} />
                 <small>Mit einem größeren Wert erhält man ein großeres PNG Bild.</small>
             </label>
 
@@ -59,7 +59,7 @@
 
         <label for="code">
             Code
-            <textarea name="code" bind:value={code} placeholder="basic.showIcon(IconNames.Heart) ..."></textarea>
+            <textarea id="code" name="code" bind:value={code} placeholder="basic.showIcon(IconNames.Heart) ..."></textarea>
             <small>Leer lassen und oben einen MakeCode Projekt Link angeben, um ein ganzes Projekt zu rendern.</small>
         </label>
   
@@ -67,9 +67,13 @@
 
 
     <div class="grid">
-        <a download="bild.svg" bind:this={svgLink}><button>SVG herunterladen</button></a> 
-        <a download="bild.png" bind:this={pngLink}><button>PNG herunterladen</button></a>
+        <a download="bild.svg" bind:this={svgLink}><button disabled={renderFailed}>SVG herunterladen</button></a> 
+        <a download="bild.png" bind:this={pngLink}><button disabled={renderFailed}>PNG herunterladen</button></a>
     </div>
+
+    {#if renderFailed}
+        <p role="alert">Das Bild konnte nicht erstellt werden. Bitte Projekt Link, Erweiterungen und Code prüfen.</p>
+    {/if}
 
     <div class="item codeImage">
         <div class="grid">
@@ -138,6 +142,7 @@
     let printModeBool = false; // if true, render black/white like MakeCode's print view
     let scalePng = 1; // faktor to scale png image
     let svgCode; 
+    let renderFailed = false; // if true, MakeCode could not render the current input
     
     let codePre;
     let iframeHandler;
@@ -174,7 +179,7 @@
             if (job !== renderJob) return; // a newer render was started meanwhile
             iframeHandler.contentWindow.postMessage({
                 type: "renderblocks",
-                id: codePre.id,
+                id: `${codePre.id}:${job}`,
                 code: renderCode,
                 options: {
                     packageId: packageIdStr,
@@ -195,41 +200,69 @@
                     renderPre();
                     break;
                 case "renderblocks":
-                    var svg = msg.svg; // this is an string containing SVG
-                    if (!svg) { console.warn("MakeCode render failed", msg.error); break; }
-                    var id = msg.id; // this is the id you sent
-                    svgCode = svg.replace(/,\.blocklyDropDownContent \.blocklyPianoDiv.*\]\]><\/style>/gims, "]]></style>");
-                    if (printModeBool) svgCode = applyPrintStyle(svgCode);
-                    var svgUri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgCode);
-                    // replace text with svg
-                    var img = document.createElement("img");
-                    svgLink.href=svgUri;
-                    img.src = svgUri;
-                    img.width = msg.width;
-                    img.height = msg.height;
-                    var code = document.getElementById(id);
-                    svgContainer.innerHTML = '';
-                    pngContainer.innerHTML = '';
-                    svgContainer.appendChild(img);
-                    
-                    svgToPng(svgCode,(imgData)=>{
-                        const pngImage = document.createElement('img');
-                        pngContainer.innerHTML = '';
-                        pngContainer.appendChild(pngImage);
-                        pngImage.src=imgData;
-                        pngLink.href = imgData;
-                        
-                    });
+                    showResult(msg);
                     break;
             }
         }, false);
+
+        async function showResult(msg) {
+            const job = renderJob;
+            const isOutdated = () => job !== renderJob;
+            if (msg.id !== `${codePre.id}:${job}`) return; // answer to an older request
+            var svg = msg.svg; // this is an string containing SVG
+            renderFailed = !svg;
+            if (!svg) {
+                console.warn("MakeCode render failed", msg.error);
+                svgContainer.innerHTML = '';
+                pngContainer.innerHTML = '';
+                svgLink.removeAttribute("href");
+                pngLink.removeAttribute("href");
+                return;
+            }
+            svgCode = svg.replace(/,\.blocklyDropDownContent \.blocklyPianoDiv.*\]\]><\/style>/gims, "]]></style>");
+            if (printModeBool) {
+                const printSvg = await applyPrintStyle(svgCode);
+                if (isOutdated()) return;
+                svgCode = printSvg;
+            }
+            var svgUri = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgCode);
+            // replace text with svg
+            var img = document.createElement("img");
+            svgLink.href=svgUri;
+            img.src = svgUri;
+            img.width = msg.width;
+            img.height = msg.height;
+            svgContainer.innerHTML = '';
+            pngContainer.innerHTML = '';
+            svgContainer.appendChild(img);
+            
+            svgToPng(svgCode,(imgData)=>{
+                if (isOutdated()) return;
+                const pngImage = document.createElement('img');
+                pngContainer.innerHTML = '';
+                pngContainer.appendChild(pngImage);
+                pngImage.src=imgData;
+                pngLink.href = imgData;
+                
+            });
+        }
     
         return renderPre;
         })();
     
+        // While someone types, wait for a pause: every render of a half typed extension or project link
+        // makes MakeCode look it up on GitHub, which only allows 60 requests per hour.
+        const TYPING_PAUSE = 500; // ms
+        let renderTimer;
+        let lastTyped = "";
         async function renderSnippets() {
+            const typed = JSON.stringify([code, packageIdStrURL, extensionsStr]);
+            const delay = typed === lastTyped ? 0 : TYPING_PAUSE;
+            lastTyped = typed;
+            clearTimeout(renderTimer);
             await tick();
-            makeCodeRenderPre(codePre);
+            clearTimeout(renderTimer);
+            renderTimer = setTimeout(makeCodeRenderPre, delay);
         }
     //// END MakeCode Renderer
 
@@ -242,22 +275,55 @@
         async function getRenderCode() {
             let renderCode = codeToRender;
             // whole project: render its blocks file, so loose blocks are included
-            if (!renderCode && packageIdStr) renderCode = await fetchProjectBlocks(packageIdStr);
+            if (!renderCode && packageIdStr) {
+                renderCode = await fetchProjectBlocks(packageIdStr);
+                // MakeCode's snippetMode only works on code, not on a blocks file
+                if (renderCode && snippetModeBool) renderCode = removeStartBlock(renderCode);
+            }
             if (unusedBlocksBool && /^\s*<xml/.test(renderCode)) renderCode = enableAllBlocks(renderCode);
             return renderCode;
         }
 
+        // Returns "" when the blocks file can't be used; MakeCode then renders the project from its code.
         async function fetchProjectBlocks(id) {
             if (!(id in projectBlocksCache)) {
                 try {
                     const res = await fetch(`${editorURL}api/${encodeURIComponent(id)}/text`);
-                    projectBlocksCache[id] = res.ok ? (await res.json())["main.blocks"] || "" : "";
+                    projectBlocksCache[id] = res.ok ? currentBlocks(await res.json()) : "";
                 } catch (e) {
                     console.warn("Could not load project blocks", e);
                     return "";
                 }
             }
             return projectBlocksCache[id];
+        }
+
+        // MakeCode keeps the old main.blocks when a project is edited in JavaScript or Python,
+        // so it is only up to date if the project was last edited as blocks.
+        function currentBlocks(files) {
+            const config = JSON.parse(files["pxt.json"] || "{}");
+            return config.preferredEditor === "blocksprj" ? files["main.blocks"] || "" : "";
+        }
+
+        // Replaces the start block with the blocks inside it, like snippetMode does for code
+        function removeStartBlock(xml) {
+            const doc = new DOMParser().parseFromString(xml, "text/xml");
+            if (doc.getElementsByTagName("parsererror").length) return xml;
+            for (const start of [...doc.documentElement.children]) {
+                if (start.getAttribute("type") !== "pxt-on-start") continue;
+                if (start.hasAttribute("disabled") || start.hasAttribute("disabled-reasons")) continue; // a loose one
+                const statement = [...start.children].find(el => el.localName === "statement");
+                const first = statement && [...statement.children].find(el => el.localName === "block");
+                if (first) {
+                    for (const pos of ["x", "y"]) {
+                        if (start.hasAttribute(pos)) first.setAttribute(pos, start.getAttribute(pos));
+                    }
+                    start.replaceWith(first);
+                } else {
+                    start.remove();
+                }
+            }
+            return new XMLSerializer().serializeToString(doc);
         }
 
         function enableAllBlocks(xml) {
@@ -315,10 +381,62 @@
                 .join(", ") + ` { ${decl} }`
         ).join("\n");
 
-        function applyPrintStyle(svg) {
-            const style = `<style type="text/css"><![CDATA[${PRINT_STYLE}]]></style>`;
-            const end = svg.lastIndexOf("</svg>");
-            return end < 0 ? svg : svg.slice(0, end) + style + svg.slice(end);
+        async function applyPrintStyle(svg) {
+            const doc = new DOMParser().parseFromString(svg, "image/svg+xml");
+            if (doc.getElementsByTagName("parsererror").length) return svg;
+
+            // MakeCode's rules paint every block white, also the ones that only show a chosen color
+            for (const block of doc.querySelectorAll(".blocklyBlock")) {
+                if (!/colou?r\w*picker/i.test(block.getAttribute("class"))) continue;
+                const path = [...block.children].find(el => el.matches(".blocklyPath"));
+                if (path) path.style.setProperty("fill", path.getAttribute("fill"), "important");
+            }
+
+            // Icons and dropdown arrows are white pictures, so they would vanish on the white blocks
+            await Promise.all([...doc.querySelectorAll(".blocklyDropdownField image")].map(async image => {
+                const href = image.getAttributeNS(XLINK, "href") || image.getAttribute("href");
+                const dark = href && await darkenWhiteImage(href);
+                if (!dark) return;
+                image.removeAttribute("href");
+                image.setAttributeNS(XLINK, "xlink:href", dark);
+            }));
+
+            const style = doc.createElementNS("http://www.w3.org/2000/svg", "style");
+            style.textContent = PRINT_STYLE;
+            doc.documentElement.appendChild(style);
+            return new XMLSerializer().serializeToString(doc);
+        }
+
+        // Turns a white picture black; returns "" for any other picture, which stays as it is.
+        // Done on the pixels, as not every program that opens the SVG knows CSS filters.
+        const XLINK = "http://www.w3.org/1999/xlink";
+        const darkImageCache = {};
+        function darkenWhiteImage(href) {
+            if (!(href in darkImageCache)) darkImageCache[href] = new Promise(resolve => {
+                const img = new Image();
+                img.onerror = () => resolve("");
+                img.onload = () => {
+                    const canvas = document.createElement("canvas");
+                    const scale = Math.max(1, 200 / img.naturalWidth); // the arrows are tiny vector pictures
+                    canvas.width = Math.round(img.naturalWidth * scale);
+                    canvas.height = Math.round(img.naturalHeight * scale);
+                    const ctx = canvas.getContext("2d");
+                    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height);
+                    const data = pixels.data;
+                    let hasWhite = false;
+                    for (let i = 0; i < data.length; i += 4) {
+                        if (data[i + 3] < 128) { data[i + 3] = 0; continue; } // shades: LEDs that are off, shadows
+                        if (Math.min(data[i], data[i + 1], data[i + 2]) < 200) return resolve("");
+                        data[i] = data[i + 1] = data[i + 2] = 0;
+                        hasWhite = true;
+                    }
+                    ctx.putImageData(pixels, 0, 0);
+                    resolve(hasWhite ? canvas.toDataURL("image/png") : "");
+                };
+                img.src = href;
+            });
+            return darkImageCache[href];
         }
     /// END Print mode
     
